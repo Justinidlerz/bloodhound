@@ -1,4 +1,198 @@
-import type { Location, Manifest, ManifestDependency, ManifestFinding } from './types.js';
+import type {
+  Confidence,
+  Location,
+  Manifest,
+  ManifestDependency,
+  ManifestFinding,
+  ManifestSource,
+  Rule,
+  Severity,
+} from './types.js';
+
+export type FindingPattern = string | RegExp;
+
+export interface FindingPromotionRule {
+  /** Target severity to promote matching findings to. Defaults to `'error'`. Never downgrades. */
+  severity?: Severity;
+  /** Match `finding.rule`. Multiple values match if any rule matches. */
+  rule?: Rule | readonly Rule[];
+  /** Match `finding.target`, `finding.declaration?.name`, or any grouped `write.target`. */
+  target?: FindingPattern | readonly FindingPattern[];
+  /** Match `finding.operation` or any grouped `write.operation`. */
+  operation?: string | readonly string[];
+  /** Match `finding.confidence` or any grouped `write.confidence`. */
+  confidence?: Confidence | readonly Confidence[];
+  /** Match `finding.snippet` or any grouped `write.snippet`. */
+  snippet?: FindingPattern | readonly FindingPattern[];
+  /** Match `finding.detail` or any grouped `write.detail`. */
+  detail?: FindingPattern | readonly FindingPattern[];
+  /** Match normalized paths (`location.original.source`, `declaration.location.original.source`, `source.file`, `source.url`). */
+  sourcePath?: FindingPattern | readonly FindingPattern[];
+}
+
+const SEVERITY_RANK: Record<Severity, number> = {
+  info: 0,
+  warning: 1,
+  error: 2,
+};
+
+function compilePattern(pattern: FindingPattern): RegExp {
+  return typeof pattern === 'string'
+    ? new RegExp(pattern)
+    : new RegExp(pattern.source, pattern.flags);
+}
+
+function asList<T>(value: T | readonly T[] | undefined): readonly T[] | undefined {
+  if (value === undefined) return undefined;
+  return Array.isArray(value) ? (value as readonly T[]) : [value as T];
+}
+
+function matchesAnyPattern(patterns: readonly RegExp[], value: string | null | undefined): boolean {
+  if (value == null) return false;
+  return patterns.some((pattern) => {
+    pattern.lastIndex = 0;
+    return pattern.test(value);
+  });
+}
+
+function normalizePath(path: string | null | undefined): string | undefined {
+  return path == null ? undefined : path.replaceAll('\\', '/');
+}
+
+interface CompiledPromotionRule {
+  severity: Severity;
+  rules?: readonly Rule[];
+  targets?: readonly RegExp[];
+  operations?: readonly string[];
+  confidences?: readonly Confidence[];
+  snippets?: readonly RegExp[];
+  details?: readonly RegExp[];
+  sourcePaths?: readonly RegExp[];
+  hasCondition: boolean;
+}
+
+function compilePromotionRule(rule: FindingPromotionRule): CompiledPromotionRule {
+  const rules = asList(rule.rule);
+  const targets = asList(rule.target)?.map(compilePattern);
+  const operations = asList(rule.operation);
+  const confidences = asList(rule.confidence);
+  const snippets = asList(rule.snippet)?.map(compilePattern);
+  const details = asList(rule.detail)?.map(compilePattern);
+  const sourcePaths = asList(rule.sourcePath)?.map(compilePattern);
+  return {
+    severity: rule.severity ?? 'error',
+    rules,
+    targets,
+    operations,
+    confidences,
+    snippets,
+    details,
+    sourcePaths,
+    hasCondition: Boolean(
+      rules !== undefined ||
+        targets !== undefined ||
+        operations !== undefined ||
+        confidences !== undefined ||
+        snippets !== undefined ||
+        details !== undefined ||
+        sourcePaths !== undefined,
+    ),
+  };
+}
+
+function matchesPromotionRule(
+  compiled: CompiledPromotionRule,
+  finding: ManifestFinding,
+  source: ManifestSource | undefined,
+): boolean {
+  if (!compiled.hasCondition) return false;
+  if (compiled.rules && !compiled.rules.includes(finding.rule)) return false;
+
+  const declarationName = finding.declaration?.name;
+  const declarationPath = normalizePath(finding.declaration?.location.original?.source);
+  const sourceFile = normalizePath(source?.file);
+  const sourceUrl = normalizePath(source?.url);
+
+  const occurrences = finding.writes?.length
+    ? finding.writes
+    : [
+        {
+          target: finding.target,
+          operation: finding.operation,
+          confidence: finding.confidence,
+          location: finding.location,
+          snippet: finding.snippet,
+          detail: finding.detail,
+        },
+      ];
+
+  return occurrences.some((occurrence) => {
+    if (
+      compiled.targets &&
+      !matchesAnyPattern(compiled.targets, occurrence.target) &&
+      !matchesAnyPattern(compiled.targets, declarationName)
+    ) {
+      return false;
+    }
+    if (compiled.operations && !compiled.operations.includes(occurrence.operation)) {
+      return false;
+    }
+    if (compiled.confidences && !compiled.confidences.includes(occurrence.confidence)) {
+      return false;
+    }
+    if (compiled.snippets && !matchesAnyPattern(compiled.snippets, occurrence.snippet)) {
+      return false;
+    }
+    if (compiled.details && !matchesAnyPattern(compiled.details, occurrence.detail)) {
+      return false;
+    }
+    if (compiled.sourcePaths) {
+      const originalPath = normalizePath(occurrence.location.original?.source);
+      const pathMatched =
+        matchesAnyPattern(compiled.sourcePaths, originalPath) ||
+        matchesAnyPattern(compiled.sourcePaths, declarationPath) ||
+        matchesAnyPattern(compiled.sourcePaths, sourceFile) ||
+        matchesAnyPattern(compiled.sourcePaths, sourceUrl);
+      if (!pathMatched) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Promote the severity of findings matching any configured rule (defaulting to `'error'`).
+ * Existing severities are never downgraded. String patterns use JavaScript RegExp syntax.
+ * The input manifest and caller-owned regexes are not mutated.
+ */
+export function promoteManifestFindings(
+  manifest: Manifest,
+  rules: readonly FindingPromotionRule[],
+): Manifest {
+  const compiledRules = rules.map(compilePromotionRule);
+  const sourcesById = new Map(manifest.sources.map((source) => [source.id, source]));
+
+  const findings = manifest.findings.map((finding) => {
+    let severity = finding.severity;
+    const source = sourcesById.get(finding.source);
+    for (const rule of compiledRules) {
+      if (SEVERITY_RANK[rule.severity] <= SEVERITY_RANK[severity]) continue;
+      if (matchesPromotionRule(rule, finding, source)) {
+        severity = rule.severity;
+      }
+    }
+    return severity === finding.severity ? finding : { ...finding, severity };
+  });
+
+  return {
+    ...manifest,
+    findings,
+    summary: {
+      ...manifest.summary,
+      errors: findings.filter((finding) => finding.severity === 'error').length,
+      warnings: findings.filter((finding) => finding.severity === 'warning').length,
+    },
+  };
+}
 
 /**
  * Remove records and resources owned by source paths matching any exclusion regex.

@@ -16,6 +16,7 @@ const dependencies = index.outgoing.get(manifest.entries[0]);
 | `parseManifest(text)`                                    | Parse and validate display inputs, returning `{ manifest, notices }`                    |
 | `ManifestIndex`                                          | Build record/source indexes, group/filter records and traverse dependency relationships |
 | `filterManifestBySourcePaths(manifest, excludePatterns)` | Remove trusted source paths and their records using regular expressions                 |
+| `promoteManifestFindings(manifest, rules)`               | Promote matching findings' severity (default `'error'`) and recalculate summary counts  |
 | `OriginalSources(manifestUrl?, workspace?, loadText?)`   | Lazily resolve source maps and original code; holds links and caches for one report     |
 | `viewerTarget`, `codeWindow`                             | Resolve generated-file previews and bounded highlighted code excerpts                   |
 | `fetchText`, `defaultLoadText`                           | Read public text resources without credentials or code execution                        |
@@ -62,3 +63,28 @@ Pass `filteredManifest` to `ManifestViewer` or `ManifestIndex`. The function is 
 The function does not mutate the input report or regexes. Trust applies to matching paths, not transitively to other packages imported by them. A package merged into a mixed chunk can only be identified per record when the report contains original source locations; unmapped records remain.
 
 Filtering does not rescan or rewrite build artifacts. `status`, `summary.bytes`, and `summary.elapsedMs` retain the original scan result and cost. Matching paths in a retained `sourceMap.sourcePaths` array become `null` without shifting source indexes; source-map files and preview content remain unchanged. The returned report remains suitable for parsing, indexing and source previews of retained records.
+
+## Promote finding severities
+
+```ts
+import { promoteManifestFindings } from '@bloodhound-rs/manifest/utils';
+
+const promotedManifest = promoteManifestFindings(manifest, [
+  { rule: 'global-write', target: /\bPrefetchSDK\b/ },
+  { rule: 'global-write', operation: 'define', target: 'PrefetchSDK', severity: 'error' },
+]);
+```
+
+Pass `promotedManifest` to `ManifestViewer` or `ManifestIndex` (composable with `filterManifestBySourcePaths`). The function is also exported from the package root. Each rule defaults `severity` to `'error'` and only promotes findings to a higher severity (`info` → `warning` → `error`); existing severities are never downgraded. Rules without any condition fields match nothing.
+
+| Rule field   | Matching behavior                                                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rule`       | Exact `finding.rule` value or array of rules.                                                                                                          |
+| `target`     | RegExp / string pattern matched against `finding.target`, `finding.declaration.name`, or grouped `writes[].target`.                                    |
+| `operation`  | Exact `finding.operation` (or grouped `writes[].operation`) value or array of values.                                                                  |
+| `confidence` | Exact `finding.confidence` (or grouped `writes[].confidence`) value or array of values.                                                                |
+| `snippet`    | RegExp / string pattern matched against `finding.snippet` or grouped `writes[].snippet`.                                                               |
+| `detail`     | RegExp / string pattern matched against `finding.detail` or grouped `writes[].detail`.                                                                 |
+| `sourcePath` | RegExp / string pattern matched against forward-slash-normalized `location.original.source`, `declaration.location.original.source`, `file`, or `url`. |
+
+All specified fields in a single rule must match the same finding (or the same grouped write occurrence). String patterns use JavaScript RegExp syntax, caller-owned regexes are not mutated, and invalid patterns throw `SyntaxError`. `summary.errors` and `summary.warnings` are recalculated without mutating the input report.
