@@ -1,5 +1,12 @@
 # @bloodhound-rs/core
 
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies [4d52d99]
+  - @bloodhound-rs/manifest@0.3.0
+
 ## 0.4.0
 
 ### Minor Changes

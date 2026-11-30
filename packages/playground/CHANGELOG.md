@@ -1,5 +1,12 @@
 # @bloodhound-rs/playground
 
+## 0.2.1
+
+### Patch Changes
+
+- Updated dependencies [4d52d99]
+  - @bloodhound-rs/manifest@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes
