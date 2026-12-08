@@ -45,6 +45,8 @@ export interface Budgets {
   maxResources: number;
   /** Maximum size of one resource. Default 16 MiB. */
   maxResourceBytes: number;
+  /** Maximum size of one source map. Default 64 MiB. */
+  maxSourceMapBytes: number;
   /** Maximum total bytes loaded. Default 256 MiB. */
   maxBytes: number;
   /** Maximum dependency depth from an entry. Default 16. */

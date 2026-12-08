@@ -23,13 +23,18 @@ pub fn from_options(options: &Object) -> napi::Result<Option<Arc<HostHttp>>> {
         .transpose()
 }
 
-pub fn request(http: &HostHttp, url: &url::Url, options: &Options) -> Result<HttpResponse, String> {
+pub fn request(
+    http: &HostHttp,
+    url: &url::Url,
+    options: &Options,
+    max_bytes: usize,
+) -> Result<HttpResponse, String> {
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
     let request = json!({
         "url": url.as_str(),
         "headers": options.request_headers.get(host),
         "timeout": options.budgets.resource_timeout_ms.max(1),
-        "maxBytes": options.budgets.max_resource_bytes,
+        "maxBytes": max_bytes,
         "userAgent": concat!("bloodhound/", env!("CARGO_PKG_VERSION")),
     })
     .to_string();

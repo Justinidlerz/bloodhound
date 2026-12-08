@@ -304,11 +304,15 @@ impl<'i> RuleBodyItemParser<'i, bool, &'static str> for Rules<'_, '_> {
     }
 }
 
-/// Read only actual top-level CSS comments, never strings or declaration values.
-pub fn source_map_reference(source: &str) -> Option<&str> {
+/// Read only actual top-level CSS comments, returning both reference and comment span.
+pub fn source_map_reference(source: &str) -> Option<(&str, Span)> {
     let mut parser = Parser::new(source);
     let mut reference = None;
-    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+    loop {
+        let start = parser.position();
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            break;
+        };
         if let Token::Comment(comment) = token {
             if let Some(value) = comment
                 .trim()
@@ -316,7 +320,13 @@ pub fn source_map_reference(source: &str) -> Option<&str> {
                 .or_else(|| comment.trim().strip_prefix('@'))
             {
                 if let Some(value) = value.trim_start().strip_prefix("sourceMappingURL=") {
-                    reference = value.split_whitespace().next();
+                    if let Some(target) = value.split_whitespace().next() {
+                        let span = Span::new(
+                            start.byte_index() as u32,
+                            parser.position().byte_index() as u32,
+                        );
+                        reference = Some((target, span));
+                    }
                 }
             }
         }

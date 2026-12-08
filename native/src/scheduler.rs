@@ -240,6 +240,7 @@ fn validate(request: &Request) -> Result<(), String> {
         ("analysisConcurrency", b.analysis_concurrency),
         ("maxResources", b.max_resources),
         ("maxResourceBytes", b.max_resource_bytes),
+        ("maxSourceMapBytes", b.max_source_map_bytes),
         ("maxBytes", b.max_bytes),
         ("maxSteps", b.max_steps),
         ("maxCandidates", b.max_candidates),
@@ -346,18 +347,39 @@ fn work(
         loaded.final_url.clone()
     };
     loaded.final_url = url.clone();
-    let map = if options.source_maps {
+    let source_map_outcome = if options.source_maps {
         match job.kind {
-            Kind::Js => loader::source_map(loader, &loaded.content, &loaded.final_url, cancel),
-            Kind::Css => css::source_map_reference(&loaded.content).and_then(|reference| {
-                loader::load_source_map(loader, reference, &loaded.final_url, cancel)
-            }),
-            Kind::Html => None,
+            Kind::Js => {
+                loader::source_map_with_outcome(loader, &loaded.content, &loaded.final_url, cancel)
+            }
+            Kind::Css => match css::source_map_reference(&loaded.content) {
+                Some((reference, span)) => loader::load_source_map_with_outcome(
+                    loader,
+                    reference,
+                    &loaded.final_url,
+                    span,
+                    cancel,
+                ),
+                None => loader::SourceMapOutcome::None,
+            },
+            Kind::Html => loader::SourceMapOutcome::None,
         }
     } else {
-        None
+        loader::SourceMapOutcome::None
     };
-    let analysis = match job.kind {
+    let (map, source_map_gap) = match source_map_outcome {
+        loader::SourceMapOutcome::Loaded(map) => (Some(map), None),
+        loader::SourceMapOutcome::BudgetExceeded { span, detail } => (
+            None,
+            Some(Gap {
+                reason: "source-map-byte-budget".into(),
+                span,
+                detail,
+            }),
+        ),
+        loader::SourceMapOutcome::None => (None, None),
+    };
+    let mut analysis = match job.kind {
         Kind::Html => html::extract(
             &loaded.content,
             if url.starts_with("memory:") {
@@ -380,6 +402,9 @@ fn work(
         }
         Kind::Css => css::analyze(&loaded.content, options.budgets.max_steps, cancel),
     };
+    if let Some(gap) = source_map_gap {
+        analysis.gaps.push(gap);
+    }
     Ok((loaded, analysis, map))
 }
 

@@ -115,6 +115,8 @@ pub struct Budgets {
     pub max_resources: usize,
     /// Maximum size of a single resource.
     pub max_resource_bytes: usize,
+    /// Maximum size of a single source map.
+    pub max_source_map_bytes: usize,
     /// Maximum total bytes loaded across the scan.
     pub max_bytes: usize,
     /// Maximum dependency depth from an entry.
@@ -140,6 +142,7 @@ impl Default for Budgets {
             resource_timeout_ms: 30_000,
             max_resources: 500,
             max_resource_bytes: 16 * 1024 * 1024,
+            max_source_map_bytes: 64 * 1024 * 1024,
             max_bytes: 256 * 1024 * 1024,
             max_depth: 16,
             max_steps: 2_000_000,
