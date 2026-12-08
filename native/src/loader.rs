@@ -4,7 +4,7 @@
 //! It is stateless apart from a shared HTTP client, so the scheduler can call
 //! it from many worker threads at once.
 
-use crate::model::{Access, Options, Source};
+use crate::model::{Access, Options, Source, Span};
 use crate::resolve;
 use crate::scheduler::Cancellation;
 use std::fs::{self, File};
@@ -66,13 +66,22 @@ impl Loader {
         })
     }
 
-    /// Loads a source, honoring access rules and byte limits.
+    /// Loads a source, honoring access rules and the default resource byte limit.
     pub fn load(&self, source: &Source, cancel: &Cancellation) -> Result<Loaded, String> {
+        self.load_with_limit(source, self.options.budgets.max_resource_bytes, cancel)
+    }
+
+    /// Loads a source, honoring access rules and an explicit byte limit.
+    pub fn load_with_limit(
+        &self,
+        source: &Source,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<Loaded, String> {
         cancel.check()?;
-        let budgets = &self.options.budgets;
         match source {
             Source::Content { content, .. } => {
-                if content.len() > budgets.max_resource_bytes {
+                if content.len() > limit {
                     return Err("resource-byte-budget".into());
                 }
                 Ok(Loaded {
@@ -85,20 +94,25 @@ impl Loader {
                 let url = source.url()?;
                 let parsed = authorize(&url, &self.options.access)?;
                 if parsed.scheme() == "file" {
-                    self.load_file(&parsed, &url, cancel)
+                    self.load_file(&parsed, &url, limit, cancel)
                 } else {
-                    self.load_http(&url, cancel)
+                    self.load_http(&url, limit, cancel)
                 }
             }
         }
     }
 
-    fn load_file(&self, parsed: &Url, url: &str, cancel: &Cancellation) -> Result<Loaded, String> {
+    fn load_file(
+        &self,
+        parsed: &Url,
+        url: &str,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<Loaded, String> {
         let path = parsed
             .to_file_path()
             .map_err(|_| "invalid-file-url".to_string())?;
         let file = File::open(&path).map_err(|e| format!("file-open-failed: {e}"))?;
-        let limit = self.options.budgets.max_resource_bytes;
         if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
             return Err("resource-byte-budget".into());
         }
@@ -111,7 +125,7 @@ impl Loader {
         })
     }
 
-    fn load_http(&self, url: &str, cancel: &Cancellation) -> Result<Loaded, String> {
+    fn load_http(&self, url: &str, limit: usize, cancel: &Cancellation) -> Result<Loaded, String> {
         let budgets = &self.options.budgets;
         let mut last_error = "resource-load-failed".to_string();
         for _attempt in 0..=budgets.retries {
@@ -119,7 +133,7 @@ impl Loader {
             for redirect in 0..=budgets.max_redirects {
                 cancel.check()?;
                 let parsed = authorize(&current, &self.options.access)?;
-                let response = match self.request_http(&parsed, cancel) {
+                let response = match self.request_http(&parsed, limit, cancel) {
                     Ok(r) => r,
                     Err(e) => {
                         last_error = e;
@@ -153,7 +167,12 @@ impl Loader {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn request_http(&self, parsed: &Url, cancel: &Cancellation) -> Result<HttpResponse, String> {
+    fn request_http(
+        &self,
+        parsed: &Url,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<HttpResponse, String> {
         let client = self.client.as_ref().ok_or("http-client-unavailable")?;
         let mut request = client.get(parsed.clone());
         let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
@@ -169,7 +188,6 @@ impl Loader {
             .get("location")
             .and_then(|h| h.to_str().ok())
             .map(str::to_owned);
-        let limit = self.options.budgets.max_resource_bytes;
         let content = if !status.is_success() {
             Ok(String::new())
         } else if response.content_length().is_some_and(|n| n > limit as u64) {
@@ -186,10 +204,15 @@ impl Loader {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn request_http(&self, parsed: &Url, cancel: &Cancellation) -> Result<HttpResponse, String> {
+    fn request_http(
+        &self,
+        parsed: &Url,
+        limit: usize,
+        cancel: &Cancellation,
+    ) -> Result<HttpResponse, String> {
         cancel.check()?;
         let http = self.http.as_ref().ok_or("http-host-unavailable")?;
-        let response = crate::wasi_http::request(http, parsed, &self.options)?;
+        let response = crate::wasi_http::request(http, parsed, &self.options, limit)?;
         cancel.check()?;
         Ok(response)
     }
@@ -254,20 +277,48 @@ pub fn read_bounded(
     Ok(out)
 }
 
+/// Outcome of loading and decoding a referenced source map.
+pub enum SourceMapOutcome {
+    Loaded(sourcemap::DecodedMap),
+    BudgetExceeded { span: Span, detail: Option<String> },
+    None,
+}
+
+impl SourceMapOutcome {
+    pub fn into_map(self) -> Option<sourcemap::DecodedMap> {
+        match self {
+            Self::Loaded(map) => Some(map),
+            Self::BudgetExceeded { .. } | Self::None => None,
+        }
+    }
+}
+
 /// Decodes the source map referenced by a `sourceMappingURL` comment, if
 /// any. Inline data URLs are decoded directly; external maps are loaded
 /// through the same loader (honoring `resource_mappings`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn source_map(
     loader: &Loader,
     content: &str,
     final_url: &str,
     cancel: &Cancellation,
 ) -> Option<sourcemap::DecodedMap> {
+    source_map_with_outcome(loader, content, final_url, cancel).into_map()
+}
+
+/// Decodes the source map referenced by a JS `sourceMappingURL` comment,
+/// preserving budget-exceeded outcomes for coverage reporting.
+pub fn source_map_with_outcome(
+    loader: &Loader,
+    content: &str,
+    final_url: &str,
+    cancel: &Cancellation,
+) -> SourceMapOutcome {
     // Only accept directives from parser-recognized comments. A string such
     // as `const x = 'sourceMappingURL=...'` must never trigger a map load.
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, content, oxc_span::SourceType::mjs()).parse();
-    let reference = parsed.program.comments.iter().rev().find_map(|comment| {
+    let Some((reference, span)) = parsed.program.comments.iter().rev().find_map(|comment| {
         let text = content.get(comment.span.start as usize..comment.span.end as usize)?;
         let text = text
             .strip_prefix("//")
@@ -277,47 +328,68 @@ pub fn source_map(
             .strip_prefix('#')
             .or_else(|| text.trim_start().strip_prefix('@'))?
             .trim_start();
-        directive
+        let target = directive
             .strip_prefix("sourceMappingURL=")?
             .split(|c: char| c.is_whitespace() || c == '*')
-            .next()
-    })?;
-    load_source_map(loader, reference, final_url, cancel)
+            .next()?;
+        Some((target, Span::new(comment.span.start, comment.span.end)))
+    }) else {
+        return SourceMapOutcome::None;
+    };
+    load_source_map_with_outcome(loader, reference, final_url, span, cancel)
 }
 
-pub fn load_source_map(
+pub fn load_source_map_with_outcome(
     loader: &Loader,
     reference: &str,
     final_url: &str,
+    span: Span,
     cancel: &Cancellation,
-) -> Option<sourcemap::DecodedMap> {
+) -> SourceMapOutcome {
     use base64::Engine as _;
-    let bytes = if let Some(data) = reference.strip_prefix("data:") {
-        let (meta, body) = data.split_once(',')?;
-        if body.len() > loader.options.budgets.max_resource_bytes.saturating_mul(3) {
-            return None;
+    let limit = loader.options.budgets.max_source_map_bytes;
+    let (bytes, detail) = if let Some(data) = reference.strip_prefix("data:") {
+        let Some((meta, body)) = data.split_once(',') else {
+            return SourceMapOutcome::None;
+        };
+        if body.len() > limit.saturating_mul(3) {
+            return SourceMapOutcome::BudgetExceeded { span, detail: None };
         }
-        if meta.ends_with(";base64") {
-            base64::engine::general_purpose::STANDARD
-                .decode(body)
-                .ok()?
+        let decoded = if meta.ends_with(";base64") {
+            base64::engine::general_purpose::STANDARD.decode(body).ok()
         } else {
-            percent_decode(body)?
-        }
+            percent_decode(body)
+        };
+        let Some(bytes) = decoded else {
+            return SourceMapOutcome::None;
+        };
+        (bytes, None)
     } else {
-        let url = resolve::join(final_url, reference).ok()?;
+        let Ok(url) = resolve::join(final_url, reference) else {
+            return SourceMapOutcome::None;
+        };
+        let detail = Some(resolve::sanitize(&url));
         let source = loader
             .options
             .resource_mappings
             .get(&url)
             .cloned()
             .unwrap_or(Source::Url { url });
-        loader.load(&source, cancel).ok()?.content.into_bytes()
+        match loader.load_with_limit(&source, limit, cancel) {
+            Ok(loaded) => (loaded.content.into_bytes(), detail),
+            Err(err) if err == "resource-byte-budget" => {
+                return SourceMapOutcome::BudgetExceeded { span, detail };
+            }
+            Err(_) => return SourceMapOutcome::None,
+        }
     };
-    if bytes.len() > loader.options.budgets.max_resource_bytes {
-        return None;
+    if bytes.len() > limit {
+        return SourceMapOutcome::BudgetExceeded { span, detail };
     }
-    sourcemap::decode_slice(&bytes).ok()
+    match sourcemap::decode_slice(&bytes) {
+        Ok(map) => SourceMapOutcome::Loaded(map),
+        Err(_) => SourceMapOutcome::None,
+    }
 }
 
 fn percent_decode(s: &str) -> Option<Vec<u8>> {
