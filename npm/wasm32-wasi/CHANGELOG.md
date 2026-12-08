@@ -1,5 +1,9 @@
 # @bloodhound-rs/core-wasm32-wasi
 
+## 0.5.0
+
+No changes in this release.
+
 ## 0.4.1
 
 ### Patch Changes

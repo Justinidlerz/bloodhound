@@ -1,5 +1,12 @@
 # @bloodhound-rs/rollup-plugin
 
+## 0.4.2
+
+### Patch Changes
+
+- Updated dependencies [41c7de2]
+  - @bloodhound-rs/core@0.5.0
+
 ## 0.4.1
 
 ### Patch Changes
